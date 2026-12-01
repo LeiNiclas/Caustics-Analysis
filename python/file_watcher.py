@@ -2,14 +2,18 @@ import argparse
 import copy
 import hashlib
 import json
+import os
+import platform
+import re
+import shutil
 import subprocess
 import sys
-import os
 import tempfile
-import time
-import platform
-import shutil
 import threading
+import time
+from datetime import datetime
+
+from benchmark_report import write_readable_report
 
 
 CONFIG_FILE_NAME = "workflow_config.json"
@@ -174,6 +178,9 @@ class PipelineHandler(FileSystemEventHandler):
         self._ignore_hash = None
         self._lock = threading.Lock()
         self._pending = False
+        self._timings = []
+        self._renderer_stage_timings = {}
+        self._renderer_runs = []
         
     
     def on_modified(self, event):
@@ -207,19 +214,365 @@ class PipelineHandler(FileSystemEventHandler):
         if not self._lock.acquire(blocking=False):
             print("Pipeline läuft bereits, Änderung ignoriert.")
             return
+        pipeline_start = time.perf_counter()
+        self._run_started_at = datetime.now().astimezone()
+        self._run_started_epoch = time.time()
+        self._initial_scene_config = {}
+        self._curve_configuration = {}
+        self._run_status = "completed"
+        self._run_error = None
+        self._timings = []
+        self._renderer_stage_timings = {}
+        self._renderer_runs = []
+        self._skipped_stages = []
         try:
+            self._initial_scene_config = load_json_file(MASTER_SCENE_JSON)
+            self._curve_configuration = load_json_file(CURVE_JSON)
             while True:
                 self._pending = False
                 self.run_pipeline()
                 if not self._pending:
                     break
         except Exception as e:
+            self._run_status = "failed"
+            self._run_error = {"type": type(e).__name__, "message": str(e)}
             import traceback
             traceback.print_exc()
         finally:
+            elapsed = time.perf_counter() - pipeline_start
             self._last_run = time.time()
-            self._lock.release()
+            try:
+                self.save_benchmark_record(elapsed)
+            finally:
+                self._lock.release()
+
+    def record_timing(self, stage, elapsed):
+        self._timings.append({"stage": stage, "elapsed_seconds": elapsed})
+
+    def record_skipped_stage(self, stage, reason):
+        self._skipped_stages.append({"stage": stage, "reason": reason})
+        if self._run_status == "completed":
+            self._run_status = "incomplete"
+
+    def run_timed_process(self, stage, command, **kwargs):
+        started = time.perf_counter()
+        try:
+            return subprocess.run(command, **kwargs)
+        finally:
+            self.record_timing(stage, time.perf_counter() - started)
+
+    def run_renderer(self, stage, arguments=None, kind="render"):
+        scene = load_json_file(SCENE_JSON)
+        scene_metrics = self.get_scene_metrics(scene) if kind == "render" else None
+        started = time.perf_counter()
+        try:
+            result = subprocess.run(
+                [self.exe_path, SCENE_JSON] + (arguments or []),
+                cwd=self.work_dir,
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace"
+            )
+        finally:
+            elapsed = time.perf_counter() - started
+            self.record_timing(stage, elapsed)
+
+        stage_timings = {}
+        renderer_metrics = {}
+        for line in result.stdout.splitlines():
+            if line.strip() == "Timing summary:":
+                continue
+            match = re.match(r"^\[timing\]\s*(.+?):\s*([0-9]+(?:\.[0-9]+)?)\s*ms\s*$", line)
+            if match:
+                stage_name = match.group(1)
+                stage_seconds = float(match.group(2)) / 1000.0
+                stage_timings[stage_name] = stage_seconds
+                self._renderer_stage_timings.setdefault(stage_name, []).append(stage_seconds)
+            elif line:
+                print(line)
+                reflection_match = re.search(
+                    r"Reflected rays hitting the caustics mesh:\s*(\d+)", line
+                )
+                if reflection_match:
+                    renderer_metrics["reflected_rays_hitting_mesh"] = int(reflection_match.group(1))
+        if result.stderr:
+            sys.stderr.write(result.stderr)
+        self._renderer_runs.append({
+            "stage": stage,
+            "kind": kind,
+            "elapsed_seconds": elapsed,
+            "return_code": result.returncode,
+            "scene_metrics": scene_metrics,
+            "nominal_primary_rays_per_second": (
+                scene_metrics["nominal_primary_rays_per_run"] / elapsed
+                if scene_metrics
+                and scene_metrics["nominal_primary_rays_per_run"] is not None
+                and elapsed > 0 else None
+            ),
+            "renderer_stage_timings_seconds": stage_timings,
+            "renderer_output_metrics": renderer_metrics
+        })
+        if result.returncode != 0:
+            self._run_status = "failed"
+        return result
+
+    @staticmethod
+    def get_scene_metrics(scene):
+        grid = scene.get("grid", {}) or {}
+        resolution = grid.get("resolution", {}) or {}
+        grid_dimensions = {axis: resolution.get(axis) for axis in "xyz"}
+        grid_values = [grid_dimensions[axis] for axis in "xyz"]
+        grid_cell_count = (
+            grid_values[0] * grid_values[1] * grid_values[2]
+            if all(isinstance(value, int) and value > 0 for value in grid_values)
+            else None
+        )
+
+        sphere_lights = scene.get("sphereLights", {}) or {}
+        if sphere_lights.get("enabled", False):
+            light_count = sphere_lights.get("count", 16)
+            rays_per_light = 100 * 100
+            light_settings = {
+                "mode": "sphere",
+                "count": light_count,
+                "resolution_per_light": [100, 100]
+            }
+        else:
+            lights = scene.get("lights", []) or []
+            light_count = len(lights)
+            light_settings = {
+                "mode": "configured",
+                "count": light_count,
+                "resolutions": [
+                    [light.get("resolutionX"), light.get("resolutionY")]
+                    for light in lights
+                ]
+            }
+            ray_counts = [
+                light.get("resolutionX", 0) * light.get("resolutionY", 0)
+                for light in lights
+                if isinstance(light.get("resolutionX", 0), int)
+                and isinstance(light.get("resolutionY", 0), int)
+            ]
+            rays_per_light = sum(ray_counts) if len(ray_counts) == light_count else None
+
+        return {
+            "implicit_surface": scene.get("implicitSurface", {}),
+            "grid_origin": grid.get("origin"),
+            "grid_size": grid.get("size"),
+            "grid_resolution": grid_dimensions,
+            "grid_cell_count": grid_cell_count,
+            "light_settings": light_settings,
+            "nominal_primary_rays_per_run": (
+                light_count * rays_per_light if rays_per_light is not None else None
+            ),
+            "compute_reflections": scene.get(REFLECTION_FLAG, False),
+            "mesh_instances": scene.get("meshes", [])
+        }
+
+    def get_build_metadata(self):
+        cache_path = os.path.join(PROJECT_ROOT, "build", "CMakeCache.txt")
+        cache_values = {}
+        if os.path.isfile(cache_path):
+            with open(cache_path, "r", encoding="utf-8", errors="replace") as cache_file:
+                for line in cache_file:
+                    if line.startswith(("CMAKE_GENERATOR:", "CMAKE_CXX_COMPILER:", "CMAKE_CUDA_COMPILER:")):
+                        key, value = line.rstrip().split("=", 1)
+                        cache_values[key.split(":", 1)[0]] = value
+
+        renderer_hash = None
+        if self.exe_path and os.path.isfile(self.exe_path):
+            digest = hashlib.sha256()
+            with open(self.exe_path, "rb") as renderer_file:
+                for block in iter(lambda: renderer_file.read(1024 * 1024), b""):
+                    digest.update(block)
+            renderer_hash = digest.hexdigest()
+
+        return {
+            "renderer_executable": self.exe_path,
+            "renderer_sha256": renderer_hash,
+            "build_configuration": os.path.basename(os.path.normpath(self.work_dir)),
+            "cmake_generator": cache_values.get("CMAKE_GENERATOR"),
+            "cxx_compiler": cache_values.get("CMAKE_CXX_COMPILER"),
+            "cuda_compiler": cache_values.get("CMAKE_CUDA_COMPILER"),
+            "python_version": sys.version,
+            "pvpython_executable": self.pvpython_path,
+            "paraview_plugin": self.plugin_path
+        }
+
+    @staticmethod
+    def get_gpu_metadata():
+        command = [
+            "nvidia-smi",
+            "--query-gpu=name,driver_version",
+            "--format=csv,noheader"
+        ]
+        try:
+            result = subprocess.run(
+                command,
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                timeout=5,
+                check=False
+            )
+        except FileNotFoundError as error:
+            return {"detection": "nvidia-smi", "status": "unavailable", "error": str(error)}
+        except subprocess.TimeoutExpired as error:
+            return {"detection": "nvidia-smi", "status": "timed_out", "error": str(error)}
+
+        if result.returncode != 0:
+            return {
+                "detection": "nvidia-smi",
+                "status": "failed",
+                "error": result.stderr.strip(),
+                "return_code": result.returncode
+            }
+
+        devices = []
+        for line in result.stdout.splitlines():
+            fields = [field.strip() for field in line.split(",", 1)]
+            if fields and fields[0]:
+                devices.append({
+                    "name": fields[0],
+                    "driver_version": fields[1] if len(fields) > 1 else None
+                })
+        return {"detection": "nvidia-smi", "status": "available", "devices": devices}
+
+    def get_output_artifacts(self):
+        preview = self._initial_scene_config.get("implicitSurface", {}).get("preview", {})
+        paths = [
+            os.path.join(self.work_dir, "caustics_primary.vtu"),
+            os.path.join(self.work_dir, "caustics_bounce.vtu"),
+            os.path.join(self.work_dir, "caustic_reflection_points.vtp"),
+            os.path.join(self.work_dir, "caustic_ray_paths.vtp"),
+            os.path.join(self.work_dir, "caustic_light_to_reflection_paths.vtp"),
+            os.path.join(self.work_dir, "caustic_reflection_paths.vtp"),
+            self.obj_path if os.path.isabs(self.obj_path) else os.path.join(self.work_dir, self.obj_path),
+            COMBINED_OBJ if os.path.isabs(COMBINED_OBJ) else os.path.join(self.work_dir, COMBINED_OBJ)
+        ]
+        paths.extend(
+            os.path.join(self.work_dir, f"caustics_{grid}_octant_{octant}.vtu")
+            for grid in ("primary", "bounce")
+            for octant in range(1, 9)
+        )
+        preview_path = preview.get("output")
+        if preview_path:
+            paths.append(
+                preview_path if os.path.isabs(preview_path)
+                else os.path.join(self.work_dir, preview_path)
+            )
     
+        artifacts = []
+        seen = set()
+        for path in paths:
+            if not path:
+                continue
+            normalized = os.path.normcase(os.path.abspath(path))
+            if normalized in seen:
+                continue
+            seen.add(normalized)
+            if not os.path.isfile(path):
+                continue
+            stat = os.stat(path)
+            artifacts.append({
+                "path": os.path.abspath(path),
+                "size_bytes": stat.st_size,
+                "modified_at": datetime.fromtimestamp(stat.st_mtime).astimezone().isoformat(),
+                "modified_during_pipeline_run": stat.st_mtime >= self._run_started_epoch
+            })
+        return artifacts
+
+    def save_benchmark_record(self, elapsed):
+        finished_at = datetime.now().astimezone()
+        started_scene_metrics = self.get_scene_metrics(self._initial_scene_config)
+        rendered_runs = [
+            run for run in self._renderer_runs if run["kind"] == "render"
+        ]
+        total_rays_attempted = sum(
+            run["scene_metrics"]["nominal_primary_rays_per_run"] or 0
+            for run in rendered_runs
+        )
+        total_rays_completed = sum(
+            run["scene_metrics"]["nominal_primary_rays_per_run"] or 0
+            for run in rendered_runs
+            if run["return_code"] == 0
+        )
+        successful_renderer_seconds = sum(
+            run["elapsed_seconds"] for run in rendered_runs if run["return_code"] == 0
+        )
+
+        renderer_stage_totals = []
+        for stage, durations in self._renderer_stage_timings.items():
+            renderer_stage_totals.append({
+                "stage": stage,
+                "run_count": len(durations),
+                "total_seconds": sum(durations),
+                "mean_seconds": sum(durations) / len(durations),
+                "min_seconds": min(durations),
+                "max_seconds": max(durations)
+            })
+
+        record = {
+            "schema_version": 1,
+            "run": {
+                "started_at": self._run_started_at.isoformat(),
+                "finished_at": finished_at.isoformat(),
+                "elapsed_seconds": elapsed,
+                "status": self._run_status,
+                "error": self._run_error
+            },
+            "machine": {
+                "hostname": platform.node(),
+                "operating_system": platform.platform(),
+                "architecture": platform.machine(),
+                "processor": platform.processor(),
+                "logical_cpu_count": os.cpu_count(),
+                "gpus": self.get_gpu_metadata()
+            },
+            "software": self.get_build_metadata(),
+            "experiment": {
+                "master_scene_file": MASTER_SCENE_JSON,
+                "scene_configuration": self._initial_scene_config,
+                "curve_configuration_file": CURVE_JSON,
+                "curve_configuration": self._curve_configuration,
+                "configured_scene_metrics": started_scene_metrics,
+                "use_octant_splitting": self._initial_scene_config.get("use_octant_splitting", False),
+                "configured_octant_count": (
+                    8 if self._initial_scene_config.get("use_octant_splitting", False) else 1
+                ),
+                "renderer_run_count": len(rendered_runs),
+                "successful_renderer_run_count": sum(
+                    1 for run in rendered_runs if run["return_code"] == 0
+                ),
+                "nominal_primary_rays_attempted": total_rays_attempted,
+                "nominal_primary_rays_completed": total_rays_completed,
+                "nominal_primary_rays_per_successful_renderer_second": (
+                    total_rays_completed / successful_renderer_seconds
+                    if successful_renderer_seconds > 0 else None
+                )
+            },
+            "timings": {
+                "pipeline_stages": self._timings,
+                "renderer_stage_totals": renderer_stage_totals,
+                "renderer_runs": self._renderer_runs,
+                "skipped_stages": self._skipped_stages
+            },
+            "output_artifacts": self.get_output_artifacts()
+        }
+
+        output_path = os.path.join(self.work_dir, "benchmark_timings.jsonl")
+        os.makedirs(self.work_dir, exist_ok=True)
+        with open(output_path, "a", encoding="utf-8") as output_file:
+            json.dump(record, output_file, separators=(",", ":"), ensure_ascii=False)
+            output_file.write("\n")
+        summary_path = write_readable_report(output_path)
+        report_path = write_readable_report(output_path, record)
+        print(f"Benchmark records saved to: {output_path}")
+        print(f"All-runs benchmark summary: {summary_path}")
+        print(f"Surface/parameter report: {report_path}")
     
     def generate_octant_scenes(self):
         with open(MASTER_SCENE_JSON) as f:
@@ -268,9 +621,10 @@ class PipelineHandler(FileSystemEventHandler):
         with open(SCENE_JSON, "w") as f:
             json.dump(master, f, indent=4)
 
-        result = subprocess.run([self.exe_path, SCENE_JSON], cwd=self.work_dir, capture_output=False)
+        result = self.run_renderer("Renderer (single scene)")
 
         if result.returncode != 0:
+            self._run_status = "failed"
             print(f"Renderer exited with code {result.returncode}.")
 
         print("Pipeline done. Waiting for changes...")
@@ -280,18 +634,20 @@ class PipelineHandler(FileSystemEventHandler):
         implicit_surface = master.get("implicitSurface", {})
         preview = implicit_surface.get("preview", {})
         if not preview.get("enabled", True):
+            self.record_skipped_stage("Implicit-surface preview", "Preview is disabled in the scene configuration.")
             return True
 
         print("Generating implicit surface preview...")
         with open(SCENE_JSON, "w") as f:
             json.dump(master, f, indent=4)
 
-        result = subprocess.run(
-            [self.exe_path, SCENE_JSON, "--preview-only"],
-            cwd=self.work_dir,
-            capture_output=False
+        result = self.run_renderer(
+            "Implicit-surface preview",
+            arguments=["--preview-only"],
+            kind="preview"
         )
         if result.returncode != 0:
+            self._run_status = "failed"
             print(f"Implicit surface preview generation failed with code {result.returncode}.")
             return False
         return True
@@ -306,39 +662,46 @@ class PipelineHandler(FileSystemEventHandler):
                 if not self.generate_implicit_preview(master):
                     return
                 self.run_reflection_stage(master)
+            else:
+                self.record_skipped_stage("Reflection renderer", "Renderer executable was not found.")
             return
         
         if (os.path.exists(CURVE_JSON)):
             print(f"Step 1/2: Generating mesh...")
             
-            result = subprocess.run(
+            result = self.run_timed_process(
+                "Surface mesh generation",
                 [sys.executable, GENERATE_PY, CURVE_JSON, self.obj_path],
                 cwd=self.work_dir,
                 capture_output=False
             )
             
             if result.returncode != 0:
+                self._run_status = "failed"
                 print("ERROR: generate_mesh.py failed.")
                 return
         else:
             print(f"{CURVE_JSON} not found, skipping mesh generation.")
+            self.record_skipped_stage("Surface mesh generation", "Curve JSON file was not found.")
         
         
         if not (self.exe_path and os.path.isfile(self.exe_path)):
             print("No renderer executable found, skipping renderer step.")
+            self.record_skipped_stage("Renderer", "Renderer executable was not found.")
             return
 
         if not self.generate_implicit_preview(master):
             return
 
         use_octant_splitting = master.get("use_octant_splitting", False)
-        print(use_octant_splitting)
         
         if not use_octant_splitting:
             self.run_single_scene()
             return
         
+        scene_generation_start = time.perf_counter()
         octant_scenes = self.generate_octant_scenes()
+        self.record_timing("Octant scene generation", time.perf_counter() - scene_generation_start)
         
         for i, scene in enumerate(octant_scenes, start=1):
             print(f"Rendering octant {i}/8...")
@@ -346,7 +709,7 @@ class PipelineHandler(FileSystemEventHandler):
             with open(SCENE_JSON, "w") as f:
                 json.dump(scene, f, indent=4)
             
-            result = subprocess.run([self.exe_path, SCENE_JSON], cwd=self.work_dir, capture_output=False)
+            result = self.run_renderer(f"Renderer (octant {i}/8)")
             
             if result.returncode != 0:
                 print(f"Renderer exited with code {result.returncode} for octant {i}.")
@@ -383,27 +746,35 @@ class PipelineHandler(FileSystemEventHandler):
         pvpython_path = resolve_executable(self.pvpython_path)
         if not pvpython_path:
             print("No valid pvpython found. Skipping mesh extraction. Set 'pvpython' in workflow_config.local.json to enable ParaView export.")
+            self.record_skipped_stage("Caustic mesh extraction", "A valid pvpython executable was not configured.")
             return
 
         if not self.plugin_path:
             print("No plugin path configured. Skipping mesh extraction.")
+            self.record_skipped_stage("Caustic mesh extraction", "No ParaView plugin path was configured.")
             return
 
         if not os.path.exists(self.plugin_path):
             print(f"Plugin not found: {self.plugin_path}. Skipping mesh extraction.")
+            self.record_skipped_stage("Caustic mesh extraction", "ParaView plugin was not found.")
             return
 
         with open(MASTER_SCENE_JSON) as f:
             master = json.load(f)
 
         print("Extracting + combining caustic meshes...")
-        result = subprocess.run([
-            pvpython_path, EXTRACT_PY,
-            "--factor", str(master.get("caustic_threshold_factor", 0.25)),
-            "--plugin", self.plugin_path,
-            "--out", COMBINED_OBJ
-        ], cwd=self.work_dir)
+        result = self.run_timed_process(
+            "Caustic mesh extraction and combining",
+            [
+                pvpython_path, EXTRACT_PY,
+                "--factor", str(master.get("caustic_threshold_factor", 0.25)),
+                "--plugin", self.plugin_path,
+                "--out", COMBINED_OBJ
+            ],
+            cwd=self.work_dir
+        )
         if result.returncode != 0:
+            self._run_status = "failed"
             print("ERROR: mesh extraction failed.")
             return
 

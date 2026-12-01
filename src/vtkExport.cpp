@@ -190,67 +190,170 @@ void exportPointsVTP(
         throw std::runtime_error("Failed while writing VTK file: " + filename);
 }
 
-void exportReflectionTrajectoriesVTP(
+void exportLineSegmentsVTP(
     const std::string& filename,
-    const float* reflectionAndMeshPoints,
+    const float* startPoints,
+    const float* endPoints,
     const int* lightIndices,
-    std::size_t trajectoryCount
+    std::size_t lineCount,
+    int startPointRole,
+    int endPointRole
 )
 {
-    if (trajectoryCount > 0 && (!reflectionAndMeshPoints || !lightIndices))
-        throw std::invalid_argument("Reflection trajectory data pointer is null.");
-    if (trajectoryCount > static_cast<std::size_t>(std::numeric_limits<int32_t>::max() / 2))
+    if (lineCount > 0 && (!startPoints || !endPoints || !lightIndices))
+        throw std::invalid_argument("Line segment data pointer is null.");
+    if (lineCount > static_cast<std::size_t>(std::numeric_limits<int32_t>::max() / 2))
         throw std::invalid_argument("Trajectory count exceeds VTK Int32 connectivity capacity.");
 
     std::ofstream f(filename);
     if (!f.is_open())
         throw std::runtime_error("Could not open VTK file: " + filename);
 
-    const std::size_t pointCount = trajectoryCount * 2;
+    const std::size_t pointCount = lineCount * 2;
     f << std::setprecision(std::numeric_limits<float>::max_digits10);
     f << "<?xml version=\"1.0\"?>\n";
     f << "<VTKFile type=\"PolyData\" version=\"0.1\" byte_order=\"LittleEndian\">\n";
     f << "  <PolyData>\n";
     f << "    <Piece NumberOfPoints=\"" << pointCount
-        << "\" NumberOfVerts=\"" << trajectoryCount
-        << "\" NumberOfLines=\"" << trajectoryCount
+        << "\" NumberOfVerts=\"0\" NumberOfLines=\"" << lineCount
         << "\" NumberOfStrips=\"0\" NumberOfPolys=\"0\">\n";
 
-    f << "      <PointData Scalars=\"point_role\">\n";
+    f << "      <PointData Scalars=\"endpoint_role\">\n";
     f << "        <DataArray type=\"Int32\" Name=\"ray_id\" format=\"ascii\">\n";
-    for (std::size_t i = 0; i < trajectoryCount; ++i)
+    for (std::size_t i = 0; i < lineCount; ++i)
         f << "          " << i << ' ' << i << '\n';
     f << "        </DataArray>\n";
     f << "        <DataArray type=\"Int32\" Name=\"light_id\" format=\"ascii\">\n";
-    for (std::size_t i = 0; i < trajectoryCount; ++i)
+    for (std::size_t i = 0; i < lineCount; ++i)
         f << "          " << lightIndices[i] << ' ' << lightIndices[i] << '\n';
     f << "        </DataArray>\n";
-    f << "        <DataArray type=\"Int32\" Name=\"point_role\" format=\"ascii\">\n";
-    for (std::size_t i = 0; i < trajectoryCount; ++i)
-        f << "          0 1\n";
+    f << "        <DataArray type=\"Int32\" Name=\"endpoint_role\" format=\"ascii\">\n";
+    for (std::size_t i = 0; i < lineCount; ++i)
+        f << "          " << startPointRole << ' ' << endPointRole << '\n';
     f << "        </DataArray>\n";
     f << "      </PointData>\n";
 
     f << "      <CellData>\n";
     f << "        <DataArray type=\"Int32\" Name=\"ray_id\" format=\"ascii\">\n";
-    for (std::size_t i = 0; i < trajectoryCount; ++i)
-        f << "          " << i << '\n';
-    for (std::size_t i = 0; i < trajectoryCount; ++i)
+    for (std::size_t i = 0; i < lineCount; ++i)
         f << "          " << i << '\n';
     f << "        </DataArray>\n";
     f << "        <DataArray type=\"Int32\" Name=\"light_id\" format=\"ascii\">\n";
-    for (std::size_t i = 0; i < trajectoryCount; ++i)
-        f << "          " << lightIndices[i] << '\n';
-    for (std::size_t i = 0; i < trajectoryCount; ++i)
+    for (std::size_t i = 0; i < lineCount; ++i)
         f << "          " << lightIndices[i] << '\n';
     f << "        </DataArray>\n";
     f << "      </CellData>\n";
 
     f << "      <Points>\n";
     f << "        <DataArray type=\"Float32\" NumberOfComponents=\"3\" format=\"ascii\">\n";
-    for (std::size_t i = 0; i < trajectoryCount; ++i)
+    for (std::size_t i = 0; i < lineCount; ++i)
+    {
+        const std::size_t base = 3 * i;
+        f << "          " << startPoints[base] << ' '
+            << startPoints[base + 1] << ' '
+            << startPoints[base + 2] << '\n';
+        f << "          " << endPoints[base] << ' '
+            << endPoints[base + 1] << ' '
+            << endPoints[base + 2] << '\n';
+    }
+    f << "        </DataArray>\n";
+    f << "      </Points>\n";
+
+    f << "      <Lines>\n";
+    f << "        <DataArray type=\"Int32\" Name=\"connectivity\" format=\"ascii\">\n";
+    for (std::size_t i = 0; i < lineCount; ++i)
+        f << "          " << 2 * i << ' ' << 2 * i + 1 << '\n';
+    f << "        </DataArray>\n";
+    f << "        <DataArray type=\"Int32\" Name=\"offsets\" format=\"ascii\">\n";
+    for (std::size_t i = 1; i <= lineCount; ++i)
+        f << "          " << i * 2 << '\n';
+    f << "        </DataArray>\n";
+    f << "      </Lines>\n";
+
+    f << "    </Piece>\n";
+    f << "  </PolyData>\n";
+    f << "</VTKFile>\n";
+
+    if (!f)
+        throw std::runtime_error("Failed while writing VTK file: " + filename);
+}
+
+void exportRayPathsVTP(
+    const std::string& filename,
+    const float* lightPoints,
+    const float* reflectionAndMeshPoints,
+    const int* lightIndices,
+    std::size_t rayCount
+)
+{
+    if (rayCount > 0 && (!lightPoints || !reflectionAndMeshPoints || !lightIndices))
+        throw std::invalid_argument("Ray path data pointer is null.");
+    if (rayCount > static_cast<std::size_t>(std::numeric_limits<int32_t>::max() / 3))
+        throw std::invalid_argument("Ray count exceeds VTK Int32 connectivity capacity.");
+
+    std::ofstream f(filename);
+    if (!f.is_open())
+        throw std::runtime_error("Could not open VTK file: " + filename);
+
+    const std::size_t pointCount = rayCount * 3;
+    f << std::setprecision(std::numeric_limits<float>::max_digits10);
+    f << "<?xml version=\"1.0\"?>\n";
+    f << "<VTKFile type=\"PolyData\" version=\"0.1\" byte_order=\"LittleEndian\">\n";
+    f << "  <PolyData>\n";
+    f << "    <Piece NumberOfPoints=\"" << pointCount
+        << "\" NumberOfVerts=\"" << rayCount
+        << "\" NumberOfLines=\"" << rayCount * 2
+        << "\" NumberOfStrips=\"0\" NumberOfPolys=\"0\">\n";
+
+    f << "      <PointData>\n";
+    f << "        <DataArray type=\"Int32\" Name=\"ray_id\" format=\"ascii\">\n";
+    for (std::size_t i = 0; i < rayCount; ++i)
+        f << "          " << i << ' ' << i << ' ' << i << '\n';
+    f << "        </DataArray>\n";
+    f << "        <DataArray type=\"Int32\" Name=\"light_id\" format=\"ascii\">\n";
+    for (std::size_t i = 0; i < rayCount; ++i)
+        f << "          " << lightIndices[i] << ' ' << lightIndices[i] << ' ' << lightIndices[i] << '\n';
+    f << "        </DataArray>\n";
+    f << "        <DataArray type=\"Int32\" Name=\"point_role\" format=\"ascii\">\n";
+    for (std::size_t i = 0; i < rayCount; ++i)
+        f << "          0 1 2\n";
+    f << "        </DataArray>\n";
+    f << "      </PointData>\n";
+
+    f << "      <CellData Scalars=\"path_type\">\n";
+    f << "        <DataArray type=\"Int32\" Name=\"ray_id\" format=\"ascii\">\n";
+    for (std::size_t i = 0; i < rayCount; ++i)
+        f << "          " << i << '\n';
+    for (std::size_t i = 0; i < rayCount; ++i)
+        f << "          " << i << '\n';
+    for (std::size_t i = 0; i < rayCount; ++i)
+        f << "          " << i << '\n';
+    f << "        </DataArray>\n";
+    f << "        <DataArray type=\"Int32\" Name=\"light_id\" format=\"ascii\">\n";
+    for (std::size_t i = 0; i < rayCount; ++i)
+        f << "          " << lightIndices[i] << '\n';
+    for (std::size_t i = 0; i < rayCount; ++i)
+        f << "          " << lightIndices[i] << '\n';
+    for (std::size_t i = 0; i < rayCount; ++i)
+        f << "          " << lightIndices[i] << '\n';
+    f << "        </DataArray>\n";
+    f << "        <DataArray type=\"Int32\" Name=\"path_type\" format=\"ascii\">\n";
+    for (std::size_t i = 0; i < rayCount; ++i)
+        f << "          0\n";
+    for (std::size_t i = 0; i < rayCount; ++i)
+        f << "          1\n";
+    for (std::size_t i = 0; i < rayCount; ++i)
+        f << "          2\n";
+    f << "        </DataArray>\n";
+    f << "      </CellData>\n";
+
+    f << "      <Points>\n";
+    f << "        <DataArray type=\"Float32\" NumberOfComponents=\"3\" format=\"ascii\">\n";
+    for (std::size_t i = 0; i < rayCount; ++i)
     {
         const std::size_t base = 6 * i;
+        f << "          " << lightPoints[3 * i] << ' '
+            << lightPoints[3 * i + 1] << ' ' << lightPoints[3 * i + 2] << '\n';
         f << "          " << reflectionAndMeshPoints[base] << ' '
             << reflectionAndMeshPoints[base + 1] << ' '
             << reflectionAndMeshPoints[base + 2] << '\n';
@@ -263,23 +366,25 @@ void exportReflectionTrajectoriesVTP(
 
     f << "      <Verts>\n";
     f << "        <DataArray type=\"Int32\" Name=\"connectivity\" format=\"ascii\">\n";
-    for (std::size_t i = 0; i < trajectoryCount; ++i)
-        f << "          " << 2 * i << '\n';
+    for (std::size_t i = 0; i < rayCount; ++i)
+        f << "          " << 3 * i + 1 << '\n';
     f << "        </DataArray>\n";
     f << "        <DataArray type=\"Int32\" Name=\"offsets\" format=\"ascii\">\n";
-    for (std::size_t i = 1; i <= trajectoryCount; ++i)
+    for (std::size_t i = 1; i <= rayCount; ++i)
         f << "          " << i << '\n';
     f << "        </DataArray>\n";
     f << "      </Verts>\n";
 
     f << "      <Lines>\n";
     f << "        <DataArray type=\"Int32\" Name=\"connectivity\" format=\"ascii\">\n";
-    for (std::size_t i = 0; i < trajectoryCount; ++i)
-        f << "          " << 2 * i << ' ' << 2 * i + 1 << '\n';
+    for (std::size_t i = 0; i < rayCount; ++i)
+        f << "          " << 3 * i << ' ' << 3 * i + 1 << '\n';
+    for (std::size_t i = 0; i < rayCount; ++i)
+        f << "          " << 3 * i + 1 << ' ' << 3 * i + 2 << '\n';
     f << "        </DataArray>\n";
     f << "        <DataArray type=\"Int32\" Name=\"offsets\" format=\"ascii\">\n";
-    for (std::size_t i = 1; i <= trajectoryCount; ++i)
-        f << "          " << 2 * i << '\n';
+    for (std::size_t i = 1; i <= rayCount * 2; ++i)
+        f << "          " << i * 2 << '\n';
     f << "        </DataArray>\n";
     f << "      </Lines>\n";
 

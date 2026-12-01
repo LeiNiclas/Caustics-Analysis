@@ -19,11 +19,22 @@ void exportPointsVTP(
     std::size_t pointCount
 );
 
-void exportReflectionTrajectoriesVTP(
+void exportLineSegmentsVTP(
     const std::string& filename,
+    const float* startPoints,
+    const float* endPoints,
+    const int* lightIndices,
+    std::size_t lineCount,
+    int startPointRole,
+    int endPointRole
+);
+
+void exportRayPathsVTP(
+    const std::string& filename,
+    const float* lightPoints,
     const float* reflectionAndMeshPoints,
     const int* lightIndices,
-    std::size_t trajectoryCount
+    std::size_t rayCount
 );
 
 void exportImplicitSurfaceVTP(

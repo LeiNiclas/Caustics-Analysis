@@ -7,11 +7,63 @@
 #define STB_IMAGE_WRITE_IMPLEMENTATION
 #include "stb_image_write.h"
 #include <algorithm>
+#include <chrono>
+#include <iomanip>
 #include <stdexcept>
+#include <utility>
+#include <vector>
 
 extern "C" char deviceCode_ptx[];
 
 const char *defaultSceneFileName = "scene.json";
+
+std::vector<std::pair<std::string, double>> timingResults;
+
+class ScopedTimer
+{
+public:
+    explicit ScopedTimer(const std::string& stage)
+        : stage_(stage), start_(Clock::now())
+    {
+    }
+
+    ~ScopedTimer()
+    {
+        stop();
+    }
+
+    void stop()
+    {
+        if (stopped_)
+            return;
+
+        const double elapsedMs =
+            std::chrono::duration<double, std::milli>(Clock::now() - start_).count();
+        timingResults.emplace_back(stage_, elapsedMs);
+        stopped_ = true;
+    }
+
+private:
+    using Clock = std::chrono::steady_clock;
+
+    std::string stage_;
+    Clock::time_point start_;
+    bool stopped_ = false;
+};
+
+void printTimingSummary()
+{
+    std::cout << "\nTiming summary:\n";
+    const std::ios::fmtflags flags = std::cout.flags();
+    const std::streamsize precision = std::cout.precision();
+    for (const auto& timing : timingResults)
+    {
+        std::cout << "[timing] " << timing.first << ": "
+                  << std::fixed << std::setprecision(3) << timing.second << " ms\n";
+    }
+    std::cout.flags(flags);
+    std::cout.precision(precision);
+}
 
 const vec3f lookUp(0.0f, 1.0f, 0.0f);
 const float orthoHeight = 1.0f;
@@ -131,8 +183,11 @@ SceneVars createScene(const SceneConfig& scene){
 
 
 int main(int ac, char **av){
+    ScopedTimer totalTimer("Total runtime");
     std::string sceneFilePath = (ac > 1) ? av[1] : defaultSceneFileName;
+    ScopedTimer sceneLoadTimer("Scene configuration loading");
     const SceneConfig config = loadScene(sceneFilePath);
+    sceneLoadTimer.stop();
     const ImplicitType implicitType = getImplicitType(config.implicitSurface.type);
     const bool previewOnly = ac > 2 && std::string(av[2]) == "--preview-only";
 
@@ -141,9 +196,12 @@ int main(int ac, char **av){
         if (!config.implicitSurface.previewEnabled)
         {
             std::cout << "Implicit surface preview is disabled in the scene config.\n";
+            totalTimer.stop();
+            printTimingSummary();
             return 0;
         }
 
+        ScopedTimer previewTimer("Implicit-surface preview generation and export");
         exportImplicitSurfaceVTP(
             config.implicitSurface.previewOutput,
             implicitType,
@@ -154,9 +212,13 @@ int main(int ac, char **av){
             config.implicitSurface.previewResolution);
         std::cout << "Wrote implicit surface preview to "
                   << config.implicitSurface.previewOutput << '\n';
+        previewTimer.stop();
+        totalTimer.stop();
+        printTimingSummary();
         return 0;
     }
 
+    ScopedTimer scenePreparationTimer("Scene and ray-tracing setup");
     SceneVars scene = createScene(config);
     vec2i fbSize(0);
     for (const LightSource& light : scene.activeLights)
@@ -387,8 +449,10 @@ int main(int ac, char **av){
         owlGeomSetGroup(implicitGeom, "world", secondaryWorld);
         owlGeomSetGroup(causticsGeom, "world", secondaryWorld);
     }
+    scenePreparationTimer.stop();
 
     // -------- RENDER FOR EACH LIGHT SOURCE --------
+    ScopedTimer renderTimer("Ray tracing across all lights");
     for (int i = 0; i < scene.activeLights.size(); ++i)
     {
         const LightSource& light = scene.activeLights[i];
@@ -402,12 +466,13 @@ int main(int ac, char **av){
         owlBuildSBT(context);
         owlRayGenLaunch2D(rayGen, lightFbSize.x, lightFbSize.y);
     }
+    cudaDeviceSynchronize();
+    renderTimer.stop();
     std::cout << "Done\n";
 
     // -------- READ GRID + EXPORT VTK --------
     // primaryGridBuffer/bounceGridBuffer are device buffers; read back to host
-    cudaDeviceSynchronize();
-
+    ScopedTimer readbackTimer("GPU-to-host readback");
     std::vector<double> hostPrimary(totalCells);
     std::vector<double> hostBounce(totalCells);
     std::vector<float>  hostReflections(reflectionBufferSize);
@@ -424,6 +489,7 @@ int main(int ac, char **av){
                reflectionCapacity * sizeof(int), cudaMemcpyDeviceToHost);
     cudaMemcpy(&hostReflectionCount, owlBufferGetPointer(counterBuffer, 0),
                sizeof(int), cudaMemcpyDeviceToHost);
+    readbackTimer.stop();
 
     const std::size_t exportedReflectionCount = static_cast<std::size_t>(
         std::max(0, std::min(hostReflectionCount, static_cast<int>(reflectionCapacity))));
@@ -432,26 +498,53 @@ int main(int ac, char **av){
     //for (auto& v : hostPrimary) v *= invN;
     //for (auto& v : hostBounce)  v *= invN;
 
+    ScopedTimer exportTimer("VTK export");
     exportVTI("caustics_primary.vtu", hostPrimary.data(), gridDims, gridOrigin, gridCellSize, "primary");
     exportVTI("caustics_bounce.vtu", hostBounce.data(), gridDims, gridOrigin, gridCellSize, "bounce");
     
     if (causticsMeshConfig)
     {
+        std::vector<float> hostLightPositions(3 * exportedReflectionCount);
         std::vector<float> hostReflectionPoints(3 * exportedReflectionCount);
+        std::vector<float> hostMeshHitPoints(3 * exportedReflectionCount);
         for (std::size_t i = 0; i < exportedReflectionCount; ++i)
         {
             const std::size_t source = 6 * i;
             const std::size_t destination = 3 * i;
+            const LightSource& light = scene.activeLights[hostReflectionLightIndices[i]];
+            hostLightPositions[destination] = light.position.x;
+            hostLightPositions[destination + 1] = light.position.y;
+            hostLightPositions[destination + 2] = light.position.z;
             hostReflectionPoints[destination] = hostReflections[source];
             hostReflectionPoints[destination + 1] = hostReflections[source + 1];
             hostReflectionPoints[destination + 2] = hostReflections[source + 2];
+            hostMeshHitPoints[destination] = hostReflections[source + 3];
+            hostMeshHitPoints[destination + 1] = hostReflections[source + 4];
+            hostMeshHitPoints[destination + 2] = hostReflections[source + 5];
         }
         exportPointsVTP("caustic_reflection_points.vtp", hostReflectionPoints.data(), exportedReflectionCount);
-        exportReflectionTrajectoriesVTP(
-            "caustic_reflection_paths.vtp",
+        exportRayPathsVTP(
+            "caustic_ray_paths.vtp",
+            hostLightPositions.data(),
             hostReflections.data(),
             hostReflectionLightIndices.data(),
             exportedReflectionCount);
+        exportLineSegmentsVTP(
+            "caustic_light_to_reflection_paths.vtp",
+            hostLightPositions.data(),
+            hostReflectionPoints.data(),
+            hostReflectionLightIndices.data(),
+            exportedReflectionCount,
+            0,
+            1);
+        exportLineSegmentsVTP(
+            "caustic_reflection_paths.vtp",
+            hostReflectionPoints.data(),
+            hostMeshHitPoints.data(),
+            hostReflectionLightIndices.data(),
+            exportedReflectionCount,
+            1,
+            2);
 
         std::cout << "Reflected rays hitting the caustics mesh: "
                   << exportedReflectionCount << std::endl;
@@ -462,8 +555,10 @@ int main(int ac, char **av){
     {
         std::cout << "No caustics mesh marked as isCausticsMesh; reflection points were not exported.\n";
     }
+    exportTimer.stop();
 
     // -------- CLEAN UP --------
+    ScopedTimer cleanupTimer("Resource cleanup");
     owlBufferRelease(frameBuffer);
     owlBufferRelease(reflectionLightIndices);
     owlBufferRelease(reflectionPoints);
@@ -473,6 +568,9 @@ int main(int ac, char **av){
     owlRayGenRelease(rayGen);
     owlModuleRelease(module);
     owlContextDestroy(context);
+    cleanupTimer.stop();
 
+    totalTimer.stop();
+    printTimingSummary();
     return 0;
 }

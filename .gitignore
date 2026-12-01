@@ -10,3 +10,5 @@ scene.json
 
 workflow_config.local.json
 workflow_config.private.json
+
+report/
