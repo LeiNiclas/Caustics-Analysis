@@ -125,8 +125,25 @@ def _render_run(record, index):
     ray_resolution = ", ".join(
         f"{size[0]} x {size[1]}" for size in resolutions if len(size) == 2
     ) or (
-        "100 x 100 per light" if light_settings.get("mode") == "sphere" else "n/a"
+        f"{light_settings['resolution_per_light'][0]} x {light_settings['resolution_per_light'][1]} per light"
+        if light_settings.get("mode") in ("line", "sphere") else "n/a"
     )
+    line_description = ""
+    if light_settings.get("mode") == "line":
+        start = light_settings.get("start")
+        end = light_settings.get("end")
+        line_description = (
+            f"{start} to {end}" if start is not None and end is not None else "configured"
+        )
+    direction = light_settings.get("direction")
+    if isinstance(direction, dict):
+        direction_values = [direction.get(axis, 0.0) for axis in "xyz"]
+        if all(value == 0 for value in direction_values):
+            direction_description = "toward origin (zero/default)"
+        else:
+            direction_description = str(direction)
+    else:
+        direction_description = direction or "toward origin (zero/default)"
     surface = metrics.get("implicit_surface", {})
     scene_grid = config.get("grid", {})
     scene_resolution = scene_grid.get("resolution", {})
@@ -141,6 +158,13 @@ def _render_run(record, index):
         " x ".join(str(value) for value in octant_dimensions)
         if all(value is not None for value in octant_dimensions) else "n/a"
     )
+    light_detail_rows = [
+        f"| Light direction | {_markdown_cell(direction_description)} |"
+    ]
+    if line_description:
+        light_detail_rows.append(
+            f"| Line light positions | {_markdown_cell(line_description)} |"
+        )
 
     lines = [
         f"## Run {index}: {_markdown_cell(_surface(record))}",
@@ -164,6 +188,7 @@ def _render_run(record, index):
         f"| Octant splitting | {'yes' if experiment.get('use_octant_splitting') else 'no'} "
         f"({octant_count} configured); octant grid {octant_grid} |",
         f"| Lights / image resolution | {_count(light_settings.get('count'))} / {_markdown_cell(ray_resolution)} |",
+        *light_detail_rows,
         f"| Nominal primary rays per renderer run | {_count(metrics.get('nominal_primary_rays_per_run'))} |",
         f"| Completed renderer runs | {_count(experiment.get('successful_renderer_run_count'))} / "
         f"{_count(experiment.get('renderer_run_count'))} |",

@@ -6,10 +6,22 @@
 struct LightSource
 {
     owl::vec3f position;
+    owl::vec3f direction;
     int resX, resY;
     bool isPunctual;
-    float fovDeg;
+    bool hasDirection;
     float coneAngle;
+};
+
+struct LineLightConfig
+{
+    bool enabled = false;
+    owl::vec3f start = owl::vec3f(0.0f);
+    owl::vec3f end = owl::vec3f(0.0f);
+    int count = 1;
+    int resolutionX = 512;
+    int resolutionY = 512;
+    float coneAngleDeg = 45.0f;
 };
 
 struct MeshInstance
@@ -30,10 +42,10 @@ struct GridConfig
 
 struct SphereLightConfig
 {
-    bool enabled;
-    int count;
-    float marginFactor;
-    float coneAngleMarginDeg;
+    bool enabled = false;
+    int count = 16;
+    float marginFactor = 2.0f;
+    float coneAngleMarginDeg = 5.0f;
 };
 
 struct ImplicitSurfaceConfig
@@ -52,6 +64,8 @@ struct SceneConfig
     std::vector<MeshInstance> meshes;
     GridConfig grid;
     SphereLightConfig sphereLights;
+    LineLightConfig lineLights;
+    owl::vec3f lightDirection = owl::vec3f(0.0f);
     ImplicitSurfaceConfig implicitSurface;
     bool computeReflections;
     bool useConvexHullForReflectionGathering;

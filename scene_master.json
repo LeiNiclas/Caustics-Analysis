@@ -1,42 +1,57 @@
 {
-    "caustic_threshold_factor": 0.85,
+    "caustic_threshold_factor": 0.2,
     "compute_reflections": false,
     "useConvexHullForReflectionGathering": false,
     "implicitSurface": {
-        "type": "hyperbolic_paraboloid",
-        "param0": 0.75,
-        "param1": 0.5,
+        "type": "perturbed_paraboloid",
+        "param0": 0.25,
+        "param1": ,
         "preview": {
             "enabled": true,
-            "resolution": 64,
+            "resolution": 128,
             "output": "implicit_surface.vtp"
         }
     },
     "lights": [
         {
             "type": "punctual",
-            "fovDeg": 45.0,
             "coneAngle": 45.0,
             "position": {
                 "x": 0.0,
                 "y": 0.0,
                 "z": 2.0
             },
-            "color": {
-                "r": 1.0,
-                "g": 1.0,
-                "b": 1.0,
-                "a": 1.0
-            },
             "resolutionX": 512,
             "resolutionY": 512
         }
     ],
+    "lightDirection": {
+        "x": 0.0,
+        "y": 0.0,
+        "z": -1.0
+    },
     "sphereLights": {
-        "enabled": true,
+        "enabled": false,
         "count": 32764,
         "marginFactor": 1.5,
         "coneAngleMarginDeg": 5.0
+    },
+    "lineLights": {
+        "enabled": false,
+        "start": {
+            "x": 0.0,
+            "y": -2.0,
+            "z": 2.0
+        },
+        "end": {
+            "x": 0.0,
+            "y": 2.0,
+            "z": 2.0
+        },
+        "count": 100,
+        "resolutionX": 512,
+        "resolutionY": 512,
+        "coneAngle": 45.0
     },
     "meshes": [
         {

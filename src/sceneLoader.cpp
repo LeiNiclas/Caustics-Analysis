@@ -1,8 +1,14 @@
 #include "sceneLoader.h"
 #include "json.hpp"
 #include <fstream>
+#include <stdexcept>
 
 using json = nlohmann::json;
+
+static owl::vec3f readVector3(const json& value)
+{
+    return { value.at("x").get<float>(), value.at("y").get<float>(), value.at("z").get<float>() };
+}
 
 SceneConfig loadScene(const std::string& path)
 {
@@ -13,19 +19,21 @@ SceneConfig loadScene(const std::string& path)
     scene.computeReflections = j.value("compute_reflections", false);
     scene.useConvexHullForReflectionGathering =
         j.value("useConvexHullForReflectionGathering", false);
+    if (j.contains("lightDirection"))
+        scene.lightDirection = readVector3(j["lightDirection"]);
 
     for (auto& light : j["lights"])
     {
         bool isPunctual = light.value("type", "orthographic") == "punctual";
-        float fov = light.value("fovDeg", 90.0f);
         float coneAngle = light.value("coneAngle", 90.0f) * M_PI / 180.0f;
 
         scene.lights.push_back(
             {
-                { light["position"]["x"], light["position"]["y"], light["position"]["z"] },
+                readVector3(light["position"]),
+                owl::vec3f(0.0f),
                 light["resolutionX"], light["resolutionY"],
                 isPunctual,
-                fov,
+                false,
                 coneAngle
             }
         );
@@ -38,6 +46,23 @@ SceneConfig loadScene(const std::string& path)
         scene.sphereLights.count = sl.value("count", 16);
         scene.sphereLights.marginFactor = sl.value("marginFactor", 2.0f);
         scene.sphereLights.coneAngleMarginDeg = sl.value("coneAngleMarginDeg", 5.0f);
+    }
+
+    if (j.contains("lineLights"))
+    {
+        const auto& lineLights = j["lineLights"];
+        scene.lineLights.enabled = lineLights.value("enabled", false);
+        if (lineLights.contains("start"))
+            scene.lineLights.start = readVector3(lineLights["start"]);
+        if (lineLights.contains("end"))
+            scene.lineLights.end = readVector3(lineLights["end"]);
+        if (scene.lineLights.enabled
+            && (!lineLights.contains("start") || !lineLights.contains("end")))
+            throw std::runtime_error("Enabled lineLights require start and end positions.");
+        scene.lineLights.count = lineLights.value("count", 1);
+        scene.lineLights.resolutionX = lineLights.value("resolutionX", 512);
+        scene.lineLights.resolutionY = lineLights.value("resolutionY", 512);
+        scene.lineLights.coneAngleDeg = lineLights.value("coneAngle", 45.0f);
     }
 
     auto implicitSurface = j.value("implicitSurface", json::object());

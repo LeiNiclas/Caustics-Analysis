@@ -330,13 +330,28 @@ class PipelineHandler(FileSystemEventHandler):
         )
 
         sphere_lights = scene.get("sphereLights", {}) or {}
-        if sphere_lights.get("enabled", False):
+        line_lights = scene.get("lineLights", {}) or {}
+        if line_lights.get("enabled", False):
+            light_count = line_lights.get("count", 1)
+            resolution_x = line_lights.get("resolutionX", 512)
+            resolution_y = line_lights.get("resolutionY", 512)
+            rays_per_light = resolution_x * resolution_y
+            light_settings = {
+                "mode": "line",
+                "count": light_count,
+                "resolution_per_light": [resolution_x, resolution_y],
+                "start": line_lights.get("start"),
+                "end": line_lights.get("end"),
+                "direction": scene.get("lightDirection", {"x": 0.0, "y": 0.0, "z": 0.0})
+            }
+        elif sphere_lights.get("enabled", False):
             light_count = sphere_lights.get("count", 16)
             rays_per_light = 100 * 100
             light_settings = {
                 "mode": "sphere",
                 "count": light_count,
-                "resolution_per_light": [100, 100]
+                "resolution_per_light": [100, 100],
+                "direction": "toward origin (fixed)"
             }
         else:
             lights = scene.get("lights", []) or []
@@ -344,6 +359,7 @@ class PipelineHandler(FileSystemEventHandler):
             light_settings = {
                 "mode": "configured",
                 "count": light_count,
+                "direction": scene.get("lightDirection", {"x": 0.0, "y": 0.0, "z": 0.0}),
                 "resolutions": [
                     [light.get("resolutionX"), light.get("resolutionY")]
                     for light in lights

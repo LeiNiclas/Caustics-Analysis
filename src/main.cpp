@@ -97,7 +97,7 @@ void setupCameraFromLight(OWLRayGen rayGen, OWLBuffer frameBuffer, OWLGroup worl
 {
     vec3f pos = light.position;
     vec3f target = vec3f(0.0f, 0.0f, 0.0f);
-    vec3f fwd = normalize(target - pos);
+    vec3f fwd = light.hasDirection ? normalize(light.direction) : normalize(target - pos);
     float aspect = fbSize.x / float(fbSize.y);
     
     vec3f right(0.0f), up(0.0f), origin;
@@ -124,6 +124,37 @@ void setupCameraFromLight(OWLRayGen rayGen, OWLBuffer frameBuffer, OWLGroup worl
     owlRayGenSet1f(rayGen, "coneAngle", light.coneAngle);
 }
 
+std::vector<LightSource> generateLineLights(const LineLightConfig& config)
+{
+    if (config.count <= 0)
+        throw std::runtime_error("lineLights.count must be positive.");
+    if (config.resolutionX <= 0 || config.resolutionY <= 0)
+        throw std::runtime_error("Line light resolutions must be positive.");
+    if (!(config.coneAngleDeg > 0.0f && config.coneAngleDeg < 180.0f))
+        throw std::runtime_error("lineLights.coneAngle must be between 0 and 180 degrees.");
+
+    std::vector<LightSource> lights;
+    lights.reserve(static_cast<std::size_t>(config.count));
+
+    for (int i = 0; i < config.count; ++i)
+    {
+        const float t = config.count == 1
+            ? 0.5f
+            : static_cast<float>(i) / static_cast<float>(config.count - 1);
+        const vec3f position = config.start + t * (config.end - config.start);
+        lights.push_back({
+            position,
+            vec3f(0.0f),
+            config.resolutionX,
+            config.resolutionY,
+            true,
+            false,
+            config.coneAngleDeg * static_cast<float>(M_PI / 180.0)
+        });
+    }
+    return lights;
+}
+
 
 std::vector<LightSource> generateSphereLights(int count, vec3f gridCenter, float boundingRadius,float marginFactor, float coneAngleMarginDeg)
 {
@@ -142,7 +173,7 @@ std::vector<LightSource> generateSphereLights(int count, vec3f gridCenter, float
 
         vec3f pos = gridCenter + radius * vec3f(cosf(theta) * r, y, sinf(theta) * r);
 
-        lights.push_back({pos, 100, 100, true, 90.0f, coneAngle});
+        lights.push_back({pos, vec3f(0.0f), 100, 100, true, false, coneAngle});
     }
 
     return lights;
@@ -151,7 +182,14 @@ std::vector<LightSource> generateSphereLights(int count, vec3f gridCenter, float
 SceneVars createScene(const SceneConfig& scene){
     std::vector<LightSource> activeLights;
 
-    if (scene.sphereLights.enabled)
+    if (scene.lineLights.enabled && scene.sphereLights.enabled)
+        throw std::runtime_error("Enable only one light mode: lineLights or sphereLights.");
+
+    if (scene.lineLights.enabled)
+    {
+        activeLights = generateLineLights(scene.lineLights);
+    }
+    else if (scene.sphereLights.enabled)
     {
         const vec3f gridCenter = scene.grid.origin + 0.5f * scene.grid.size;
         const float boundingRadius = 0.5f * length(scene.grid.size);
@@ -164,6 +202,20 @@ SceneVars createScene(const SceneConfig& scene){
     else
     {
         activeLights = scene.lights;
+    }
+
+    if (!scene.sphereLights.enabled)
+    {
+        const bool hasConfiguredDirection =
+            dot(scene.lightDirection, scene.lightDirection) > 0.0f;
+        for (LightSource& light : activeLights)
+        {
+            light.direction = scene.lightDirection;
+            light.hasDirection = hasConfiguredDirection;
+            if (!hasConfiguredDirection && dot(light.position, light.position) <= 0.0f)
+                throw std::runtime_error(
+                    "A light at the origin requires a non-zero lightDirection.");
+        }
     }
 
     SceneVars sceneVars = SceneVars();
